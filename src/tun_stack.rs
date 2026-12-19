@@ -50,7 +50,7 @@ enum StackEvent {
 }
 
 pub(crate) struct TunProtocolStack {
-    input: Sender<StackEvent>,
+    input: SyncSender<StackEvent>,
     client: AtrClient,
     fake_pool: Option<Arc<FakeIpPool>>,
     close: Arc<AtomicBool>,
@@ -72,7 +72,7 @@ impl TunProtocolStack {
         download_bytes: Arc<AtomicU64>,
         download_packets: Arc<AtomicU64>,
     ) -> AtrResult<Self> {
-        let (input, input_rx) = mpsc::channel();
+        let (input, input_rx) = mpsc::sync_channel(512);
         let waker = StackWaker {
             tx: input.clone(),
             armed: Arc::new(AtomicBool::new(false)),
@@ -113,8 +113,12 @@ impl TunProtocolStack {
 
     /// Returns true when the packet was accepted by the protocol stack.  A false
     /// result means the caller must send it through the raw L3 fallback.
-    pub(crate) fn accept_packet(&self, packet: Vec<u8>) -> bool {
-        let Some((protocol, destination, port)) = ipv4_protocol_and_port(&packet) else {
+    pub(crate) fn accept_packet(
+        &self,
+        packet: &[u8],
+        routes: &mut HashMap<(u8, Ipv4Addr, u16), bool>,
+    ) -> bool {
+        let Some((protocol, destination, port)) = ipv4_protocol_and_port(packet) else {
             return false;
         };
         // Fake addresses stand for domain resources and are never routable
@@ -123,33 +127,48 @@ impl TunProtocolStack {
         // managed for that port. Nothing else can be carried by name.
         if self.fake_pool.is_some() && FakeIpPool::contains(destination) {
             if protocol == 6 {
-                return self.input.send(StackEvent::Packet(packet)).is_ok();
+                return self.enqueue_packet(packet);
             }
             reatrust::log_write(&format!(
                 "[NulConnect][FakeDNS] dropped protocol {protocol} packet to fake address {destination}:{port}"
             ));
             return true;
         }
-        let managed = match protocol {
-            6 => matches!(
-                self.client.route_tcp(&destination.to_string(), port),
-                RouteDecision::Managed(_)
-            ),
-            17 => matches!(
-                self.client.route_udp(&destination.to_string(), port),
-                RouteDecision::Managed(_)
-            ),
-            _ => false,
-        };
+        if !matches!(protocol, 6 | 17) {
+            return false;
+        }
+        // The uplink worker owns this cache for exactly one immutable snapshot.
+        // Use the stable routing API on misses so helper also builds against
+        // previously released libreatrust versions.
+        if routes.len() >= 4096 {
+            routes.clear();
+        }
+        let managed = *routes
+            .entry((protocol, destination, port))
+            .or_insert_with(|| {
+                let host = destination.to_string();
+                let route = if protocol == 6 {
+                    self.client.route_tcp(&host, port)
+                } else {
+                    self.client.route_udp(&host, port)
+                };
+                matches!(route, RouteDecision::Managed(_))
+            });
         if !managed {
             return false;
         }
-        self.input.send(StackEvent::Packet(packet)).is_ok()
+        self.enqueue_packet(packet)
+    }
+
+    fn enqueue_packet(&self, packet: &[u8]) -> bool {
+        // Apply backpressure to the TUN reader. The worker drops its receiver
+        // on exit so shutdown also releases a blocked sender.
+        self.input.send(StackEvent::Packet(packet.to_vec())).is_ok()
     }
 
     pub(crate) fn stop(&self) {
         self.close.store(true, Ordering::SeqCst);
-        let _ = self.input.send(StackEvent::Wake);
+        let _ = self.input.try_send(StackEvent::Wake);
         if let Some(worker) = self.worker.lock().unwrap().take() {
             let _ = worker.join();
         }
@@ -245,14 +264,14 @@ impl TxToken for StackTxToken {
 /// collapse into one event.
 #[derive(Clone)]
 struct StackWaker {
-    tx: Sender<StackEvent>,
+    tx: SyncSender<StackEvent>,
     armed: Arc<AtomicBool>,
 }
 
 impl StackWaker {
     fn wake(&self) {
         if !self.armed.swap(true, Ordering::SeqCst) {
-            let _ = self.tx.send(StackEvent::Wake);
+            let _ = self.tx.try_send(StackEvent::Wake);
         }
     }
 
@@ -264,6 +283,7 @@ impl StackWaker {
 struct TcpFlow {
     /// When the app's SYN was accepted (milliseconds, `now_millis`).
     started_ms: u64,
+    closing_since: Option<Instant>,
     remote: Option<Arc<TcpTunnel>>,
     /// Data read from the tunnel; `None` until the tunnel is connected.
     remote_rx: Option<Receiver<Vec<u8>>>,
@@ -380,7 +400,8 @@ fn run_transport_stack(
             .take()
             .into_iter()
             .chain(std::iter::from_fn(|| input_rx.try_recv().ok()));
-        for event in events {
+        let mut accepted = Vec::new();
+        for event in events.take(64) {
             let StackEvent::Packet(packet) = event else {
                 continue;
             };
@@ -397,6 +418,15 @@ fn run_transport_stack(
                     _ => continue,
                 }
                 phy.enqueue(packet);
+                iface.poll_ingress_single(smoltcp_now(), &mut phy, &mut sockets);
+                if protocol == 6 {
+                    replenish_listener(
+                        &mut sockets,
+                        &mut tcp_listeners,
+                        (destination, port),
+                        &mut accepted,
+                    );
+                }
                 upload_packets.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -406,7 +436,7 @@ fn run_transport_stack(
             &client,
             fake_pool.as_deref(),
             &mut sockets,
-            &mut tcp_listeners,
+            accepted,
             &mut tcp_flows,
             &mut tcp_recv_buffer,
             &waker,
@@ -455,9 +485,7 @@ fn run_transport_stack(
     }
     for flow in udp_flows.into_values() {
         flow.closed.store(true, Ordering::SeqCst);
-        if let Some(remote) = flow.remote {
-            let _ = remote.close();
-        }
+        close_udp_in_background(flow.remote);
     }
     let _ = l3;
     let _ = download_packets;
@@ -469,6 +497,16 @@ fn close_in_background(remote: Option<Arc<TcpTunnel>>) {
     if let Some(remote) = remote {
         let _ = thread::Builder::new()
             .name("nulconnect-tun-close".into())
+            .spawn(move || {
+                let _ = remote.close();
+            });
+    }
+}
+
+fn close_udp_in_background(remote: Option<Arc<UdpTunnel>>) {
+    if let Some(remote) = remote {
+        let _ = thread::Builder::new()
+            .name("nulconnect-udp-close".into())
             .spawn(move || {
                 let _ = remote.close();
             });
@@ -520,6 +558,26 @@ fn sweep_idle_listeners(
             udp.last_used.remove(&target);
         }
         sockets.remove(handle);
+    }
+}
+
+type AcceptedTcp = (SocketHandle, (Ipv4Addr, u16));
+
+// A listening smoltcp socket becomes the connection on the first SYN.
+// Replace it before the next packet, including SYNs in the same TUN batch.
+fn replenish_listener(
+    sockets: &mut SocketSet<'static>,
+    listeners: &mut Listeners,
+    target: (Ipv4Addr, u16),
+    accepted: &mut Vec<AcceptedTcp>,
+) {
+    let Some(&handle) = listeners.by_target.get(&target) else {
+        return;
+    };
+    if sockets.get::<tcp::Socket>(handle).is_active() {
+        listeners.remove_handle(handle);
+        accepted.push((handle, target));
+        ensure_tcp_listener(sockets, listeners, target.0, target.1);
     }
 }
 
@@ -599,25 +657,18 @@ fn process_tcp(
     client: &AtrClient,
     fake_pool: Option<&FakeIpPool>,
     sockets: &mut SocketSet<'static>,
-    listeners: &mut Listeners,
+    accepted: Vec<AcceptedTcp>,
     flows: &mut HashMap<SocketHandle, TcpFlow>,
     recv_buffer: &mut [u8],
     waker: &StackWaker,
     upload_bytes: &Arc<AtomicU64>,
     download_bytes: &Arc<AtomicU64>,
 ) {
-    // A listener that accepted a connection becomes that flow's socket; a
-    // fresh listener takes its place for the next connection.
-    let accepted: Vec<_> = listeners
-        .by_handle
-        .keys()
-        .copied()
-        .filter(|handle| sockets.get::<tcp::Socket>(*handle).is_active())
-        .collect();
-    for handle in accepted {
-        let Some((target_ip, target_port)) = listeners.remove_handle(handle) else {
+    for (handle, (target_ip, target_port)) in accepted {
+        if !sockets.get::<tcp::Socket>(handle).is_active() {
+            sockets.remove(handle);
             continue;
-        };
+        }
         let (connect_tx, connect_rx) = mpsc::channel();
         let client = client.clone();
         // A fake address stands for a domain: connect by name so the gateway
@@ -649,6 +700,7 @@ fn process_tcp(
             handle,
             TcpFlow {
                 started_ms: now_millis(),
+                closing_since: None,
                 remote: None,
                 remote_rx: None,
                 download_pending: None,
@@ -661,7 +713,6 @@ fn process_tcp(
                 closed: Arc::new(AtomicBool::new(false)),
             },
         );
-        ensure_tcp_listener(sockets, listeners, target_ip, target_port);
     }
 
     for (&handle, flow) in flows.iter_mut() {
@@ -708,12 +759,19 @@ fn process_tcp(
             deliver_download(flow, socket, download_bytes);
         }
 
-        if tcp_flow_finished(
-            socket.state(),
-            socket.may_recv(),
-            socket.may_send(),
-            now_millis().saturating_sub(flow.started_ms),
+        let state = socket.state();
+        let expired = if matches!(
+            state,
+            tcp::State::LastAck | tcp::State::Closing | tcp::State::FinWait1 | tcp::State::FinWait2
         ) {
+            flow.closing_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                >= Duration::from_secs(120)
+        } else {
+            false
+        };
+        if expired || tcp_flow_finished(state, now_millis().saturating_sub(flow.started_ms)) {
             flow.closed.store(true, Ordering::SeqCst);
         }
     }
@@ -731,15 +789,13 @@ fn process_tcp(
     }
 }
 
-/// A flow whose app-side handshake is still running can neither send nor
-/// receive yet, so "neither direction open" only means finished once the
-/// handshake is over. A handshake that never completes is given up after
-/// [`HANDSHAKE_TIMEOUT_MS`] so half-open sockets cannot pile up.
-fn tcp_flow_finished(state: tcp::State, may_recv: bool, may_send: bool, age_ms: u64) -> bool {
+// LastAck and Closing still need egress and retransmission even when
+// neither direction is accessible to the application.
+fn tcp_flow_finished(state: tcp::State, age_ms: u64) -> bool {
     match state {
-        tcp::State::Closed => true,
+        tcp::State::Closed | tcp::State::TimeWait => true,
         tcp::State::SynReceived | tcp::State::SynSent => age_ms > HANDSHAKE_TIMEOUT_MS,
-        _ => !may_recv && !may_send,
+        _ => false,
     }
 }
 
@@ -966,9 +1022,7 @@ fn process_udp(
     for key in dead {
         if let Some(flow) = flows.remove(&key) {
             flow.closed.store(true, Ordering::SeqCst);
-            if let Some(remote) = flow.remote {
-                let _ = remote.close();
-            }
+            close_udp_in_background(flow.remote);
         }
     }
 }
@@ -1066,26 +1120,116 @@ mod tests {
     fn a_flow_is_not_finished_while_its_handshake_is_running() {
         // Regression: SYN-RECEIVED has neither send nor receive open, and
         // treating that as "finished" killed every flow at birth.
-        assert!(!tcp_flow_finished(State::SynReceived, false, false, 0));
-        assert!(!tcp_flow_finished(State::SynSent, false, false, 1_000));
+        assert!(!tcp_flow_finished(State::SynReceived, 0));
+        assert!(!tcp_flow_finished(State::SynSent, 1_000));
         assert!(tcp_flow_finished(
             State::SynReceived,
-            false,
-            false,
             HANDSHAKE_TIMEOUT_MS + 1
         ));
     }
 
     #[test]
-    fn established_and_closing_flows_are_judged_by_open_directions() {
-        assert!(!tcp_flow_finished(State::Established, true, true, 0));
-        assert!(!tcp_flow_finished(State::CloseWait, false, true, 0));
-        assert!(!tcp_flow_finished(State::FinWait2, true, false, 0));
-        assert!(tcp_flow_finished(State::LastAck, false, false, 0));
-        assert!(tcp_flow_finished(State::TimeWait, false, false, 0));
-        assert!(tcp_flow_finished(State::Closed, false, false, 0));
+    fn closing_flows_survive_until_fin_ack() {
+        assert!(!tcp_flow_finished(State::Established, 0));
+        assert!(!tcp_flow_finished(State::CloseWait, 0));
+        assert!(!tcp_flow_finished(State::FinWait2, 0));
+        assert!(!tcp_flow_finished(State::LastAck, 0));
+        assert!(tcp_flow_finished(State::TimeWait, 0));
+        assert!(tcp_flow_finished(State::Closed, 0));
     }
 
+    #[test]
+    fn concurrent_syns_to_the_same_target_are_accepted() {
+        let mut device = Loopback::new(Medium::Ip);
+        let mut iface = Interface::new(
+            Config::new(HardwareAddress::Ip),
+            &mut device,
+            SmoltcpInstant::from_millis(0),
+        );
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8));
+        });
+        let mut sockets = SocketSet::new(vec![]);
+        let small = || tcp::SocketBuffer::new(vec![0; 4096]);
+        let mut listeners = super::Listeners::default();
+        let dst = Ipv4Addr::LOCALHOST;
+        super::ensure_tcp_listener(&mut sockets, &mut listeners, dst, 1234);
+        super::ensure_tcp_listener(&mut sockets, &mut listeners, dst, 1234);
+        let server = listeners.by_target[&(dst, 1234)];
+        let client = sockets.add(tcp::Socket::new(small(), small()));
+        sockets
+            .get_mut::<tcp::Socket>(client)
+            .connect(iface.context(), (IpAddress::v4(127, 0, 0, 1), 1234), 50000)
+            .unwrap();
+        let client2 = sockets.add(tcp::Socket::new(small(), small()));
+        sockets
+            .get_mut::<tcp::Socket>(client2)
+            .connect(iface.context(), (IpAddress::v4(127, 0, 0, 1), 1234), 50001)
+            .unwrap();
+        let mut accepted = Vec::new();
+        for tick in 1..=10 {
+            let now = SmoltcpInstant::from_millis(tick);
+            iface.poll_egress(now, &mut device, &mut sockets);
+            while !matches!(
+                iface.poll_ingress_single(now, &mut device, &mut sockets),
+                smoltcp::iface::PollIngressSingleResult::None
+            ) {
+                super::replenish_listener(&mut sockets, &mut listeners, (dst, 1234), &mut accepted);
+            }
+        }
+        assert_eq!(accepted.len(), 2);
+        for h in [server, client, client2] {
+            assert_eq!(sockets.get::<tcp::Socket>(h).state(), State::Established);
+        }
+    }
+
+    #[test]
+    fn last_ack_delivers_queued_reply() {
+        let mut device = Loopback::new(Medium::Ip);
+        let mut iface = Interface::new(
+            Config::new(HardwareAddress::Ip),
+            &mut device,
+            SmoltcpInstant::from_millis(0),
+        );
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8));
+        });
+        let mut sockets = SocketSet::new(vec![]);
+        let small = || tcp::SocketBuffer::new(vec![0; 4096]);
+        let server = sockets.add(tcp::Socket::new(small(), small()));
+        let client = sockets.add(tcp::Socket::new(small(), small()));
+        sockets.get_mut::<tcp::Socket>(server).listen(1234).unwrap();
+        let mut clock = 0i64;
+        let mut poll = |iface: &mut Interface, device: &mut Loopback, sockets: &mut SocketSet| {
+            clock += 1;
+            iface.poll(SmoltcpInstant::from_millis(clock), device, sockets);
+        };
+        sockets
+            .get_mut::<tcp::Socket>(client)
+            .connect(iface.context(), (IpAddress::v4(127, 0, 0, 1), 1234), 50000)
+            .unwrap();
+        for _ in 0..10 {
+            poll(&mut iface, &mut device, &mut sockets);
+        }
+        assert!(sockets.get::<tcp::Socket>(server).may_send());
+
+        sockets.get_mut::<tcp::Socket>(client).close();
+        for _ in 0..10 {
+            poll(&mut iface, &mut device, &mut sockets);
+        }
+        let sock = sockets.get_mut::<tcp::Socket>(server);
+        assert_eq!(sock.state(), State::CloseWait);
+        sock.send_slice(b"reply").unwrap();
+        sock.close();
+        assert_eq!(sock.state(), State::LastAck);
+        if tcp_flow_finished(sock.state(), 0) {
+            sockets.remove(server);
+        }
+        for _ in 0..10 {
+            poll(&mut iface, &mut device, &mut sockets);
+        }
+        assert_eq!(sockets.get::<tcp::Socket>(client).recv_queue(), 5);
+    }
     #[test]
     fn download_survives_partial_writes_and_ends_with_fin() {
         let mut device = Loopback::new(Medium::Ip);
@@ -1128,6 +1272,7 @@ mod tests {
         });
         let mut flow = TcpFlow {
             started_ms: 0,
+            closing_since: None,
             remote: None,
             remote_rx: Some(rx),
             download_pending: None,

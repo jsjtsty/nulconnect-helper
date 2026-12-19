@@ -438,6 +438,7 @@ fn spawn_tun_to_l3(
             let mut written_packets = 0usize;
             let mut samples = 0usize;
             let mut ipv6_dropped = 0usize;
+            let mut routes=std::collections::HashMap::new();
             let mut buf = vec![0u8; 65_535];
             while !close.load(Ordering::SeqCst) {
                 match device.receive(&mut buf) {
@@ -463,7 +464,7 @@ fn spawn_tun_to_l3(
                                 }
                                 continue;
                             }
-                            if protocol_stack.accept_packet(packet.to_vec()) {
+                            if protocol_stack.accept_packet(packet,&mut routes) {
                                 continue;
                             }
                             let start = Instant::now();
