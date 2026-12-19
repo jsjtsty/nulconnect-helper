@@ -19,13 +19,13 @@ use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SOCKET_BUFFER: usize = 256 * 1024;
 const MAX_UDP_FLOWS: usize = 512;
-/// Bounded capacity for channels between flow threads and the stack loop, so
+/// Bounded capacity for channels between flow tasks and the stack loop, so
 /// a stalled peer cannot grow an in-memory queue without limit.
 const FLOW_CHANNEL_CAPACITY: usize = 8;
 /// UDP flows without traffic in either direction for this long are reaped,
@@ -74,6 +74,7 @@ impl TunProtocolStack {
     ) -> AtrResult<Self> {
         let (input, input_rx) = mpsc::sync_channel(512);
         let waker = StackWaker {
+            runtime: reatrust::io_runtime().map_err(|e| AtrError::Internal(e.to_string()))?,
             tx: input.clone(),
             armed: Arc::new(AtomicBool::new(false)),
         };
@@ -259,11 +260,12 @@ impl TxToken for StackTxToken {
     }
 }
 
-/// Signals the stack loop that a flow thread produced work (data, a connect
+/// Signals the stack loop that a flow task produced work (data, a connect
 /// result, free upload capacity). Repeated wakes before the loop runs again
 /// collapse into one event.
 #[derive(Clone)]
 struct StackWaker {
+    runtime: &'static tokio::runtime::Handle,
     tx: SyncSender<StackEvent>,
     armed: Arc<AtomicBool>,
 }
@@ -281,40 +283,36 @@ impl StackWaker {
 }
 
 struct TcpFlow {
+    tasks: tokio::task::JoinSet<()>,
     /// When the app's SYN was accepted (milliseconds, `now_millis`).
     started_ms: u64,
     closing_since: Option<Instant>,
     remote: Option<Arc<TcpTunnel>>,
     /// Data read from the tunnel; `None` until the tunnel is connected.
-    remote_rx: Option<Receiver<Vec<u8>>>,
+    remote_rx: Option<flume::Receiver<Vec<u8>>>,
     /// A chunk only partly written into the app-facing socket.
     download_pending: Option<(Vec<u8>, usize)>,
     /// The tunnel reached end of stream; send FIN once everything received
     /// before it has been delivered.
     remote_eof: bool,
     fin_sent: bool,
-    remote_tx: Option<Sender<Vec<u8>>>,
-    remote_write_rx: Option<Receiver<Vec<u8>>>,
-    connect_rx: Option<Receiver<AtrResult<Arc<TcpTunnel>>>>,
-    /// Upload chunks queued for the writer thread; gates how much the stack
+    remote_tx: Option<flume::Sender<Vec<u8>>>,
+    remote_write_rx: Option<flume::Receiver<Vec<u8>>>,
+    connect_rx: Option<flume::Receiver<AtrResult<Arc<TcpTunnel>>>>,
+    /// Upload chunks queued for the writer task; gates how much the stack
     /// loop drains from the app-facing socket.
     upload_pending: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
 }
 
 struct UdpFlow {
+    // Dropping the flow cancels its reader/writer, releasing the UDP registration.
+    _tasks: tokio::task::JoinSet<()>,
     local: Ipv4Addr,
     local_port: u16,
-    remote: Option<Arc<UdpTunnel>>,
-    remote_rx: Option<Receiver<Vec<u8>>>,
-    /// Datagrams for the writer thread, which keeps a slow tunnel from
-    /// blocking the stack loop.
-    upload_tx: Option<SyncSender<Vec<u8>>>,
-    connect_rx: Option<Receiver<AtrResult<Arc<UdpTunnel>>>>,
-    pending: VecDeque<Vec<u8>>,
-    /// Epoch milliseconds of the last datagram in either direction.
+    remote_rx: flume::Receiver<Vec<u8>>,
+    upload_tx: flume::Sender<Vec<u8>>,
     last_activity: u64,
-    closed: Arc<AtomicBool>,
 }
 
 /// Listening sockets keyed by destination. A listener is re-created on
@@ -444,7 +442,7 @@ fn run_transport_stack(
             &download_bytes,
         );
         process_udp(
-            &client,
+            &l3,
             &mut sockets,
             &udp_listeners,
             &mut udp_flows,
@@ -467,7 +465,7 @@ fn run_transport_stack(
         }
 
         // Sleep until smoltcp needs a timer, a packet arrives or a flow
-        // thread has work; never spin while idle.
+        // task has work; never spin while idle.
         let wait = iface
             .poll_delay(now, &sockets)
             .map(|delay| Duration::from_millis(delay.total_millis()))
@@ -479,38 +477,8 @@ fn run_transport_stack(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    for flow in tcp_flows.into_values() {
-        flow.closed.store(true, Ordering::SeqCst);
-        close_in_background(flow.remote);
-    }
-    for flow in udp_flows.into_values() {
-        flow.closed.store(true, Ordering::SeqCst);
-        close_udp_in_background(flow.remote);
-    }
-    let _ = l3;
+    // Flow-owned task sets cancel both directions on removal or shutdown.
     let _ = download_packets;
-}
-
-/// `TcpTunnel::close` joins the tunnel worker, which can take as long as a
-/// stalled write; never do that on the stack loop.
-fn close_in_background(remote: Option<Arc<TcpTunnel>>) {
-    if let Some(remote) = remote {
-        let _ = thread::Builder::new()
-            .name("nulconnect-tun-close".into())
-            .spawn(move || {
-                let _ = remote.close();
-            });
-    }
-}
-
-fn close_udp_in_background(remote: Option<Arc<UdpTunnel>>) {
-    if let Some(remote) = remote {
-        let _ = thread::Builder::new()
-            .name("nulconnect-udp-close".into())
-            .spawn(move || {
-                let _ = remote.close();
-            });
-    }
 }
 
 fn sweep_idle_listeners(
@@ -669,7 +637,7 @@ fn process_tcp(
             sockets.remove(handle);
             continue;
         }
-        let (connect_tx, connect_rx) = mpsc::channel();
+        let (connect_tx, connect_rx) = flume::bounded(1);
         let client = client.clone();
         // A fake address stands for a domain: connect by name so the gateway
         // resolves it. An address whose mapping is gone stays an IP string and
@@ -678,7 +646,8 @@ fn process_tcp(
             .and_then(|pool| pool.domain_for(target_ip))
             .unwrap_or_else(|| target_ip.to_string());
         let connect_waker = waker.clone();
-        thread::spawn(move || {
+        waker.runtime.spawn_blocking(move || {
+            if connect_tx.is_disconnected() {return;}
             let result = match client.route_tcp(&target, target_port) {
                 RouteDecision::Managed(_) => TcpTunnel::connect(&client, &target, target_port)
                     .map(Arc::new)
@@ -695,10 +664,11 @@ fn process_tcp(
             let _ = connect_tx.send(result);
             connect_waker.wake();
         });
-        let (remote_tx, remote_write_rx) = mpsc::channel();
+        let (remote_tx, remote_write_rx) = flume::bounded(FLOW_CHANNEL_CAPACITY);
         flows.insert(
             handle,
             TcpFlow {
+                tasks: tokio::task::JoinSet::new(),
                 started_ms: now_millis(),
                 closing_since: None,
                 remote: None,
@@ -719,22 +689,22 @@ fn process_tcp(
         if let Some(connect_rx) = &flow.connect_rx {
             match connect_rx.try_recv() {
                 Ok(Ok(remote)) => {
-                    start_tcp_flow_threads(flow, &remote, waker);
+                    start_tcp_tasks(flow, &remote, waker);
                     flow.remote = Some(remote);
                     flow.connect_rx = None;
                 }
-                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                Ok(Err(_)) | Err(flume::TryRecvError::Disconnected) => {
                     sockets.get_mut::<tcp::Socket>(handle).abort();
                     flow.connect_rx = None;
                     flow.closed.store(true, Ordering::SeqCst);
                 }
-                Err(TryRecvError::Empty) => {}
+                Err(flume::TryRecvError::Empty) => {}
             }
         }
 
         let socket = sockets.get_mut::<tcp::Socket>(handle);
         if flow.remote.is_some() {
-            // The writer thread paces itself on the tunnel socket, so stop
+            // The writer task paces itself on the tunnel socket, so stop
             // draining the app-facing socket once too much upload data is
             // queued: the TCP window closes instead of buffering here.
             while flow.upload_pending.load(Ordering::Relaxed) < FLOW_CHANNEL_CAPACITY {
@@ -744,10 +714,10 @@ fn process_tcp(
                     _ => break,
                 };
                 flow.upload_pending.fetch_add(1, Ordering::Relaxed);
-                if tx.send(recv_buffer[..n].to_vec()).is_ok() {
+                if tx.try_send(recv_buffer[..n].to_vec()).is_ok() {
                     upload_bytes.fetch_add(n as u64, Ordering::Relaxed);
                 } else {
-                    // The writer thread is gone; the upload direction is dead.
+                    // The writer task is gone; the upload direction is dead.
                     flow.upload_pending.fetch_sub(1, Ordering::Relaxed);
                     flow.remote_tx = None;
                     socket.abort();
@@ -782,9 +752,7 @@ fn process_tcp(
         .map(|(handle, _)| *handle)
         .collect();
     for handle in dead {
-        if let Some(flow) = flows.remove(&handle) {
-            close_in_background(flow.remote);
-        }
+        flows.remove(&handle);
         let _ = sockets.remove(handle);
     }
 }
@@ -799,53 +767,43 @@ fn tcp_flow_finished(state: tcp::State, age_ms: u64) -> bool {
     }
 }
 
-fn start_tcp_flow_threads(flow: &mut TcpFlow, remote: &Arc<TcpTunnel>, waker: &StackWaker) {
-    let reader_remote = remote.clone();
-    let reader_closed = flow.closed.clone();
-    let reader_waker = waker.clone();
-    let (incoming_tx, incoming_rx) = mpsc::sync_channel(FLOW_CHANNEL_CAPACITY);
-    flow.remote_rx = Some(incoming_rx);
-    thread::spawn(move || {
-        let mut buf = vec![0u8; 64 * 1024];
-        while !reader_closed.load(Ordering::SeqCst) {
-            match reader_remote.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if incoming_tx.send(buf[..n].to_vec()).is_err() {
+fn start_tcp_tasks(flow: &mut TcpFlow, remote: &Arc<TcpTunnel>, waker: &StackWaker) {
+    let reader = remote.clone();
+    let wake = waker.clone();
+    let (tx, rx) = flume::bounded(FLOW_CHANNEL_CAPACITY);
+    flow.remote_rx = Some(rx);
+    flow.tasks.spawn_on(
+        async move {
+            while let Ok(Some(data)) = reader.recv_chunk().await {
+                if tx.send_async(data).await.is_err() {
+                    break;
+                }
+                wake.wake();
+            }
+            drop(tx);
+            wake.wake();
+        },
+        waker.runtime,
+    );
+    if let Some(rx) = flow.remote_write_rx.take() {
+        let writer = remote.clone();
+        let closed = flow.closed.clone();
+        let pending = flow.upload_pending.clone();
+        let wake = waker.clone();
+        flow.tasks.spawn_on(
+            async move {
+                while let Ok(data) = rx.recv_async().await {
+                    if writer.send_chunk(data).await.is_err() {
+                        closed.store(true, Ordering::Release);
+                        wake.wake();
                         break;
                     }
-                    reader_waker.wake();
+                    pending.fetch_sub(1, Ordering::Release);
+                    wake.wake();
                 }
-            }
-        }
-        // Dropping the sender tells the stack loop the stream ended.
-        drop(incoming_tx);
-        reader_waker.wake();
-    });
-
-    if let Some(write_rx) = flow.remote_write_rx.take() {
-        let writer_remote = remote.clone();
-        let writer_closed = flow.closed.clone();
-        let writer_pending = flow.upload_pending.clone();
-        let writer_waker = waker.clone();
-        thread::spawn(move || {
-            while !writer_closed.load(Ordering::SeqCst) {
-                match write_rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(data) => {
-                        if writer_remote.write(&data).is_err() {
-                            writer_closed.store(true, Ordering::SeqCst);
-                            writer_waker.wake();
-                            break;
-                        }
-                        writer_pending.fetch_sub(1, Ordering::Relaxed);
-                        // Upload capacity freed up: resume draining the socket.
-                        writer_waker.wake();
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-        });
+            },
+            waker.runtime,
+        );
     }
 }
 
@@ -860,8 +818,8 @@ fn deliver_download(flow: &mut TcpFlow, socket: &mut tcp::Socket, download_bytes
             };
             match remote_rx.try_recv() {
                 Ok(data) => flow.download_pending = Some((data, 0)),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
+                Err(flume::TryRecvError::Empty) => break,
+                Err(flume::TryRecvError::Disconnected) => {
                     flow.remote_eof = true;
                     break;
                 }
@@ -889,7 +847,7 @@ fn deliver_download(flow: &mut TcpFlow, socket: &mut tcp::Socket, download_bytes
 }
 
 fn process_udp(
-    client: &AtrClient,
+    l3: &Arc<L3Tunnel>,
     sockets: &mut SocketSet<'static>,
     listeners: &Listeners,
     flows: &mut HashMap<(SocketHandle, Ipv4Addr, u16), UdpFlow>,
@@ -898,171 +856,94 @@ fn process_udp(
     download_bytes: &Arc<AtomicU64>,
 ) {
     let now = now_millis();
-    for (&(target, target_port), &handle) in listeners.by_target.iter() {
+    for (&(target, port), &handle) in &listeners.by_target {
         let socket = sockets.get_mut::<udp::Socket>(handle);
-        let mut datagrams = Vec::new();
         while let Ok((data, meta)) = socket.recv() {
-            let IpAddress::Ipv4(source_ip) = meta.endpoint.addr;
-            datagrams.push((source_ip, meta.endpoint.port, data.to_vec()));
-        }
-        for (source_ip, source_port, data) in datagrams {
-            let key = (handle, source_ip, source_port);
+            let IpAddress::Ipv4(local) = meta.endpoint.addr;
+            let key = (handle, local, meta.endpoint.port);
             if !flows.contains_key(&key) && flows.len() < MAX_UDP_FLOWS {
-                let (connect_tx, connect_rx) = mpsc::channel();
-                let client = client.clone();
-                let target_string = target.to_string();
-                let connect_waker = waker.clone();
-                thread::spawn(move || {
-                    let result = match client.route_udp(&target_string, target_port) {
-                        RouteDecision::Managed(_) => {
-                            UdpTunnel::connect(&client, &target_string, target_port)
-                                .map(Arc::new)
-                                .map_err(|e| AtrError::NetworkFailed(e.to_string()))
-                        }
-                        RouteDecision::Direct => Err(AtrError::NotFound(format!(
-                            "resource not managed for {target_string}:{target_port}"
-                        ))),
-                    };
-                    let _ = connect_tx.send(result);
-                    connect_waker.wake();
-                });
+                let Ok(tunnel) = l3.open_udp(target, port) else {
+                    continue;
+                };
                 flows.insert(
                     key,
-                    UdpFlow {
-                        local: source_ip,
-                        local_port: source_port,
-                        remote: None,
-                        remote_rx: None,
-                        upload_tx: None,
-                        connect_rx: Some(connect_rx),
-                        pending: VecDeque::new(),
-                        last_activity: now,
-                        closed: Arc::new(AtomicBool::new(false)),
-                    },
+                    udp_flow(Arc::new(tunnel), local, meta.endpoint.port, now, waker),
                 );
             }
             if let Some(flow) = flows.get_mut(&key) {
                 flow.last_activity = now;
-                if let Some(upload_tx) = &flow.upload_tx {
-                    // UDP tolerates loss: drop rather than block when the
-                    // tunnel cannot keep up.
-                    let len = data.len();
-                    if upload_tx.try_send(data).is_ok() {
-                        upload_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                    }
-                } else if flow.pending.len() < UDP_PENDING_DATAGRAMS {
-                    flow.pending.push_back(data);
-                }
-            }
-        }
-
-        for (_, flow) in flows
-            .iter_mut()
-            .filter(|((flow_handle, _, _), _)| *flow_handle == handle)
-        {
-            if let Some(connect_rx) = &flow.connect_rx {
-                match connect_rx.try_recv() {
-                    Ok(Ok(remote)) => {
-                        start_udp_flow_threads(flow, &remote, waker);
-                        flow.remote = Some(remote);
-                        flow.connect_rx = None;
-                    }
-                    Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-                        flow.closed.store(true, Ordering::SeqCst);
-                        flow.connect_rx = None;
-                    }
-                    Err(TryRecvError::Empty) => {}
-                }
-            }
-            if let Some(upload_tx) = &flow.upload_tx {
-                while let Some(data) = flow.pending.pop_front() {
-                    let len = data.len();
-                    if upload_tx.try_send(data).is_ok() {
-                        upload_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                    }
-                }
-            }
-            if let Some(remote_rx) = &flow.remote_rx {
-                loop {
-                    match remote_rx.try_recv() {
-                        Ok(data) => {
-                            flow.last_activity = now;
-                            let endpoint = IpEndpoint::new(
-                                IpAddress::v4(
-                                    flow.local.octets()[0],
-                                    flow.local.octets()[1],
-                                    flow.local.octets()[2],
-                                    flow.local.octets()[3],
-                                ),
-                                flow.local_port,
-                            );
-                            if socket.send_slice(&data, endpoint).is_ok() {
-                                download_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-                            }
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            flow.closed.store(true, Ordering::SeqCst);
-                            break;
-                        }
-                    }
+                if flow.upload_tx.try_send(data.to_vec()).is_ok() {
+                    upload_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 }
             }
         }
     }
-    // Reap closed and idle flows so the table stays below MAX_UDP_FLOWS and
-    // memory does not accumulate for finished one-shot senders.
-    let dead: Vec<_> = flows
-        .iter()
-        .filter(|(_, flow)| {
-            udp_flow_expired(flow.closed.load(Ordering::SeqCst), flow.last_activity, now)
-        })
-        .map(|(key, _)| *key)
-        .collect();
-    for key in dead {
-        if let Some(flow) = flows.remove(&key) {
-            flow.closed.store(true, Ordering::SeqCst);
-            close_udp_in_background(flow.remote);
+    // Scan each flow once, independently of the number of listener sockets.
+    flows.retain(|&(handle, _, _), flow| {
+        let socket = sockets.get_mut::<udp::Socket>(handle);
+        for _ in 0..FLOW_CHANNEL_CAPACITY {
+            match flow.remote_rx.try_recv() {
+                Ok(data) => {
+                    flow.last_activity = now;
+                    let endpoint = IpEndpoint::new(IpAddress::Ipv4(flow.local), flow.local_port);
+                    if socket.send_slice(&data, endpoint).is_ok() {
+                        download_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    }
+                }
+                Err(flume::TryRecvError::Empty) => break,
+                Err(flume::TryRecvError::Disconnected) => return false,
+            }
         }
-    }
+        !udp_flow_expired(flow.upload_tx.is_disconnected(), flow.last_activity, now)
+    });
 }
 
-fn start_udp_flow_threads(flow: &mut UdpFlow, remote: &Arc<UdpTunnel>, waker: &StackWaker) {
-    let reader_remote = remote.clone();
-    let reader_closed = flow.closed.clone();
-    let reader_waker = waker.clone();
-    let (incoming_tx, incoming_rx) = mpsc::sync_channel(FLOW_CHANNEL_CAPACITY);
-    flow.remote_rx = Some(incoming_rx);
-    thread::spawn(move || {
-        let mut buf = vec![0u8; 65_535];
-        while !reader_closed.load(Ordering::SeqCst) {
-            match reader_remote.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if incoming_tx.send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                    reader_waker.wake();
+fn udp_flow(
+    tunnel: Arc<UdpTunnel>,
+    local: Ipv4Addr,
+    local_port: u16,
+    last_activity: u64,
+    waker: &StackWaker,
+) -> UdpFlow {
+    let mut tasks = tokio::task::JoinSet::new();
+    let (incoming, remote_rx) = flume::bounded(FLOW_CHANNEL_CAPACITY);
+    let (upload_tx, upload) = flume::bounded(UDP_PENDING_DATAGRAMS);
+    let reader = tunnel.clone();
+    let wake = waker.clone();
+    tasks.spawn_on(
+        async move {
+            while let Ok(data) = reader.recv_datagram().await {
+                if incoming.send_async(data).await.is_err() {
+                    break;
+                }
+                wake.wake();
+            }
+            drop(incoming);
+            wake.wake();
+        },
+        waker.runtime,
+    );
+    let wake = waker.clone();
+    tasks.spawn_on(
+        async move {
+            while let Ok(data) = upload.recv_async().await {
+                if tunnel.send_datagram(data).await.is_err() {
+                    break;
                 }
             }
-        }
-    });
-
-    let writer_remote = remote.clone();
-    let writer_closed = flow.closed.clone();
-    let (upload_tx, upload_rx) = mpsc::sync_channel::<Vec<u8>>(UDP_PENDING_DATAGRAMS);
-    flow.upload_tx = Some(upload_tx);
-    thread::spawn(move || {
-        while !writer_closed.load(Ordering::SeqCst) {
-            match upload_rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(data) => {
-                    let _ = writer_remote.write(&data);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-    });
+            drop(upload);
+            wake.wake();
+        },
+        waker.runtime,
+    );
+    UdpFlow {
+        _tasks: tasks,
+        local,
+        local_port,
+        remote_rx,
+        upload_tx,
+        last_activity,
+    }
 }
 
 fn ipv4_protocol_and_port(packet: &[u8]) -> Option<(u8, Ipv4Addr, u16)> {
@@ -1114,7 +995,48 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-    use std::sync::mpsc;
+
+    #[test]
+    fn dropping_udp_flows_cancels_both_tasks_and_releases_registrations() {
+        let mut client = reatrust::AtrClient::new(reatrust::ClientConfig {
+            server_host: "localhost".into(),
+            server_port: 443,
+            ..Default::default()
+        })
+        .unwrap();
+        let peer = Ipv4Addr::new(192, 0, 2, 1);
+        let mut snapshot = reatrust::ResourceSnapshot::default();
+        snapshot.ip_resources.push(reatrust::IpResource {
+            ip_min: peer,
+            ip_max: peer,
+            port_min: 53,
+            port_max: 53,
+            protocol: "udp".into(),
+            app_id: "app".into(),
+            node_group_id: "group".into(),
+        });
+        client.set_resource(snapshot);
+        let l3 = Arc::new(client.open_l3_tunnel().unwrap());
+        let waker = super::StackWaker {
+            runtime: reatrust::io_runtime().unwrap(),
+            tx: std::sync::mpsc::sync_channel(1).0,
+            armed: Arc::default(),
+        };
+        let flows: Vec<_> = (0..128)
+            .map(|i| {
+                let remote = Arc::new(l3.open_udp(peer, 53).unwrap());
+                super::udp_flow(remote, Ipv4Addr::LOCALHOST, 20000 + i, 0, &waker)
+            })
+            .collect();
+        assert_eq!(Arc::strong_count(&l3), 129);
+        drop(flows);
+        let start = std::time::Instant::now();
+        while Arc::strong_count(&l3) > 1 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        l3.close().unwrap();
+    }
 
     #[test]
     fn a_flow_is_not_finished_while_its_handshake_is_running() {
@@ -1263,7 +1185,7 @@ mod tests {
         // Tunnel data far larger than the 4 KiB socket buffers, in chunks
         // that never fit in one write.
         let expected: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-        let (tx, rx) = mpsc::sync_channel(64);
+        let (tx, rx) = flume::bounded(64);
         let chunks: Vec<Vec<u8>> = expected.chunks(10_000).map(<[u8]>::to_vec).collect();
         std::thread::spawn(move || {
             for chunk in chunks {
@@ -1271,6 +1193,7 @@ mod tests {
             }
         });
         let mut flow = TcpFlow {
+            tasks: tokio::task::JoinSet::new(),
             started_ms: 0,
             closing_since: None,
             remote: None,
